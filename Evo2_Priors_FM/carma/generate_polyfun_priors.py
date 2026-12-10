@@ -61,7 +61,7 @@ BASE = "/grand/GeomicVar/mconery/evo2_variant_scoring_mapping"
 DEFAULT_LOCI_FILE = Path(BASE) / "loci_definition" / "t2d_eur_loci.tsv"
 DEFAULT_SUMSTATS_DIR = Path(BASE) / "variant_lists"
 DEFAULT_OUT_DIR = Path(BASE) / "priors_polyfun"
-DEFAULT_SNPVAR_DIR = "/grand/GeomicVar/mconery/resources/polyfun/polyfun_repo"
+DEFAULT_SNPVAR_DIR = "/grand/GeomicVar/mconery/resources/polyfun"
 SNPVAR_FILES = ["snpvar_meta.chr1_7.parquet", "snpvar_meta.chr8_22.parquet"]
 
 PRIOR_SUFFIX = ".polyfun_prior_weights.tsv"
