@@ -1,43 +1,45 @@
 #!/usr/bin/env python
 """
-Step 5b: Build PolyFun-informed CARMA prior files for all T2D EUR loci.
+Step 5b: Build PolyFun-informed CARMA prior files for all T2D EUR loci, using
+PolyFun's precomputed genome-wide per-SNP heritabilities.
 
-Source: UK Biobank PolyFun results for T2D (Weissbrod et al. 2020), one row per
-SNP with columns CHR BP SNP A1 A2 beta_prior_var ... (positions are hg19).
-Only `beta_prior_var` is used. It is the per-SNP prior causal effect variance
-that PolyFun estimates from functional annotations with S-LDSC (leave-one-
-chromosome-out). The PIP / posterior columns are UKB *results*, not priors, and
-are ignored.
+Source: the two files shipped in the PolyFun GitHub repo
+  snpvar_meta.chr1_7.parquet, snpvar_meta.chr8_22.parquet
+(UK Biobank imputed SNPs, hg19; columns include CHR, BP, A1, A2 and
+`snpvar_bin`, the per-SNP heritability PolyFun uses as its prior). These are
+functional priors meta-analysed across UK Biobank traits, not T2D-specific.
 
 Conversion to CARMA format (same layout as the Evo2 prior files):
   SNP_ID        MVP variant ID, exactly as in {locus}.variants.tsv
-  prior_weight  beta_prior_var / median(beta_prior_var of matched variants in
-                the locus). So a typical variant gets 1.0, which is also the
-                neutral weight finemap_CARMA_t2d.R gives to unmatched variants.
-                Unmatched variants are written as NA (the R script fills 1.0).
-  beta_prior_var, polyfun_snp, match_method   provenance columns
+  prior_weight  snpvar / median(snpvar of matched variants in the locus).
+                A typical variant gets 1.0, which is also the neutral weight
+                finemap_CARMA_t2d.R gives to unmatched variants. Unmatched
+                variants are written as NA (the R script fills 1.0).
+  snpvar, polyfun_snp, match_method   provenance columns
 
-PolyFun's own fine-mapping makes prior causal probability proportional to
-beta_prior_var within a locus, and a per-locus rescaling preserves those ratios.
+Before scaling, snpvar is floored the same way PolyFun's extract_snpvar.py does
+it: values below (genome-wide max snpvar) / q are raised to that floor, which
+caps the largest:smallest prior ratio at q (default 100, as in PolyFun; --q 0
+turns this off). PolyFun's prior causal probability is proportional to snpvar
+within a locus, and a per-locus rescaling preserves those ratios.
 
 Matching MVP variants to PolyFun rows (--match-on):
-  auto      rsID if the variant file has rsIDs, otherwise position (default)
-  rsid      match on rsID; when alleles are known on both sides they must agree
-            (as an unordered pair, strand flips allowed). No liftover needed.
-  position  match on chr:pos plus unordered alleles. MVP is GRCh38 and PolyFun
-            UKB is hg19, so pass --liftover-chain hg38ToHg19.over.chain.gz
-            (requires `pip install pyliftover`). The MVP variants are lifted, not
-            the ~10M+ PolyFun rows.
+  position  chr + pos + unordered alleles, strand flips allowed (default).
+            MVP variant files and the PolyFun files are both hg19.
+  rsid      rsID, with an allele check when alleles are known on both sides.
+            Only available if the parquet files carry a SNP column of rsIDs.
 
 Rerun safety:
   - Loci that already have a prior file (or a .nomatch marker) are skipped.
-  - The big PolyFun file is read only if at least one locus still needs work,
-    streamed in chunks and filtered to the keys we need.
+  - The parquet files are read only if at least one locus still needs work,
+    in batches, keeping only rows we can use.
   - Files are written to a temp name and renamed, so a killed job never leaves
     a half-written prior file.
   - If the overall match rate across pending loci is below --min-match-rate,
-    nothing is written (a wrong ID scheme or build would otherwise silently
-    produce near-uniform priors).
+    nothing is written and per-locus rates go to
+    polyfun_match_summary.ABORTED.tsv.
+
+Requires pandas and pyarrow.
 
 Output:
   {BASE}/priors_polyfun/{locus_id}.polyfun_prior_weights.tsv
@@ -59,21 +61,13 @@ BASE = "/grand/GeomicVar/mconery/evo2_variant_scoring_mapping"
 DEFAULT_LOCI_FILE = Path(BASE) / "loci_definition" / "t2d_eur_loci.tsv"
 DEFAULT_SUMSTATS_DIR = Path(BASE) / "variant_lists"
 DEFAULT_OUT_DIR = Path(BASE) / "priors_polyfun"
-DEFAULT_POLYFUN = "/grand/GeomicVar/mconery/resources/polyfun/polyfun_results_disease_T2D.txt.gz"
+DEFAULT_SNPVAR_DIR = "/grand/GeomicVar/mconery/resources/polyfun/polyfun_repo"
+SNPVAR_FILES = ["snpvar_meta.chr1_7.parquet", "snpvar_meta.chr8_22.parquet"]
 
 PRIOR_SUFFIX = ".polyfun_prior_weights.tsv"
 NOMATCH_SUFFIX = ".polyfun_prior_weights.nomatch"
 
-# Candidate column names in the MVP variant files (matched case-insensitively)
-RSID_COLS = ["rsid", "rs_id", "rsnum", "rs", "snp", "dbsnp_id", "dbsnp", "marker", "marker_id"]
-CHR_COLS = ["chr", "chrom", "chromosome", "#chrom", "chr_name", "chrom_hg38"]
-POS_COLS = ["pos", "bp", "position", "base_pair_location", "pos_hg38", "bp_hg38", "genpos"]
-ALLELE_PAIRS = [
-    ("ref", "alt"), ("a1", "a2"), ("allele1", "allele2"), ("effect_allele", "other_allele"),
-    ("ea", "nea"), ("effect_allele", "non_effect_allele"), ("alt", "ref"),
-]
-SNPID_POS_RE = re.compile(r"^(?:chr)?([0-9]{1,2}|X|Y|MT|M)[:_](\d+)[:_]([ACGTN]+)[:_/]([ACGTN]+)$",
-                          re.IGNORECASE)
+# MVP variant file layout: SNP_ID (rsID), CHR, POS, REF, ALT, ...
 RSID_RE = re.compile(r"^rs\d+$")
 _COMP = str.maketrans("ACGTacgt", "TGCAtgca")
 
@@ -87,196 +81,162 @@ def norm_chr(s: pd.Series) -> pd.Series:
     return s.replace({"23": "X", "M": "MT"})
 
 
-def allele_key(a1: pd.Series, a2: pd.Series) -> pd.Series:
+def allele_key(a1: pd.Series, a2: pd.Series) -> np.ndarray:
     """Unordered allele pair, e.g. ('G','A') -> 'A|G'."""
-    a1 = a1.astype(str).str.upper()
-    a2 = a2.astype(str).str.upper()
-    return np.where(a1 <= a2, a1 + "|" + a2, a2 + "|" + a1)
+    a1 = pd.Series(a1).astype(str).str.upper().to_numpy()
+    a2 = pd.Series(a2).astype(str).str.upper().to_numpy()
+    return np.where(a1 <= a2, np.char.add(np.char.add(a1.astype(str), "|"), a2.astype(str)),
+                    np.char.add(np.char.add(a2.astype(str), "|"), a1.astype(str)))
 
 
-def complement_key(key: pd.Series) -> pd.Series:
+def complement_key(key) -> np.ndarray:
     parts = pd.Series(key).str.split("|", expand=True)
-    c1 = parts[0].str.translate(_COMP)
-    c2 = parts[1].str.translate(_COMP)
-    return allele_key(c1, c2)
+    return allele_key(parts[0].str.translate(_COMP), parts[1].str.translate(_COMP))
 
 
-def atomic_write_tsv(df: pd.DataFrame, path: Path) -> None:
+def atomic_write_text(path: Path, writer) -> None:
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     os.close(fd)
     try:
-        df.to_csv(tmp, sep="\t", index=False, na_rep="NA")
+        writer(tmp)
         os.replace(tmp, path)
     finally:
         if os.path.exists(tmp):
             os.remove(tmp)
 
 
-def touch_atomic(path: Path, text: str) -> None:
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
-    with os.fdopen(fd, "w") as f:
-        f.write(text)
-    os.replace(tmp, path)
-
-
-def find_col(cols_lower: dict, candidates):
+def pick(cols, *candidates):
+    lower = {c.lower(): c for c in cols}
     for c in candidates:
-        if c in cols_lower:
-            return cols_lower[c]
+        if c.lower() in lower:
+            return lower[c.lower()]
     return None
 
 
 # ---------------------------------------------------------------------------
-# Parse MVP variant files into a common key table
+# MVP variant files
 # ---------------------------------------------------------------------------
 
 def parse_variants(path: Path) -> pd.DataFrame:
-    """Return SNP_ID plus whichever of rsid / chr / pos / akey can be found."""
+    """SNP_ID, rsid, chr, pos, akey from an MVP {locus}.variants.tsv."""
     ss = pd.read_csv(path, sep="\t", dtype=str)
     if "SNP_ID" not in ss.columns:
         raise ValueError(f"{path}: no SNP_ID column")
-    lower = {c.lower(): c for c in ss.columns}
-    out = pd.DataFrame({"SNP_ID": ss["SNP_ID"]})
-
-    # rsID: SNP_ID itself, or a dedicated column
-    if ss["SNP_ID"].str.match(RSID_RE).mean() > 0.5:
-        out["rsid"] = ss["SNP_ID"]
-    else:
-        for cand in RSID_COLS:
-            col = lower.get(cand)
-            if col is not None and col != "SNP_ID" and ss[col].astype(str).str.match(RSID_RE).mean() > 0.5:
-                out["rsid"] = ss[col]
-                break
-
-    # Position + alleles: dedicated columns first, otherwise parse SNP_ID
-    chr_col, pos_col = find_col(lower, CHR_COLS), find_col(lower, POS_COLS)
-    a_cols = next(((lower[a], lower[b]) for a, b in ALLELE_PAIRS if a in lower and b in lower), None)
-    parsed = ss["SNP_ID"].str.extract(SNPID_POS_RE)
-    parsed_ok = parsed[0].notna().mean() > 0.5
-
-    if chr_col and pos_col:
-        out["chr"] = norm_chr(ss[chr_col])
-        out["pos"] = pd.to_numeric(ss[pos_col], errors="coerce")
-    elif parsed_ok:
-        out["chr"] = norm_chr(parsed[0])
-        out["pos"] = pd.to_numeric(parsed[1], errors="coerce")
-
-    if a_cols:
-        out["akey"] = allele_key(ss[a_cols[0]], ss[a_cols[1]])
-    elif parsed_ok:
-        out["akey"] = allele_key(parsed[2], parsed[3])
-
-    if "akey" in out:
-        out.loc[out["akey"].str.contains("NAN|NONE", regex=True, na=True), "akey"] = np.nan
+    chr_col = pick(ss.columns, "CHR", "CHROM", "chromosome") or ss.columns[1]
+    pos_col = pick(ss.columns, "POS", "BP", "position") or ss.columns[2]
+    ref_col = pick(ss.columns, "REF") or ss.columns[3]
+    alt_col = pick(ss.columns, "ALT") or ss.columns[4]
+    out = pd.DataFrame({
+        "SNP_ID": ss["SNP_ID"],
+        "rsid": ss["SNP_ID"].where(ss["SNP_ID"].str.match(RSID_RE)),
+        "chr": norm_chr(ss[chr_col]),
+        "pos": pd.to_numeric(ss[pos_col], errors="coerce"),
+        "akey": allele_key(ss[ref_col], ss[alt_col]),
+    })
+    if out["pos"].isna().mean() > 0.5:
+        raise ValueError(f"{path}: column '{pos_col}' does not look like positions")
     return out
 
 
-def liftover_positions(df: pd.DataFrame, chain_file: str) -> pd.DataFrame:
-    """Lift MVP (GRCh38) chr/pos to PolyFun build. Unliftable rows get pos=NaN."""
+# ---------------------------------------------------------------------------
+# PolyFun snpvar parquet files
+# ---------------------------------------------------------------------------
+
+def iter_parquet_batches(path: str, batch_size: int = 1_000_000):
+    """Yield pandas DataFrames with standardised columns CHR, BP, A1, A2, snpvar[, SNP]."""
     try:
-        from pyliftover import LiftOver
+        import pyarrow.parquet as pq
     except ImportError:
-        sys.exit("ERROR: --liftover-chain needs pyliftover (pip install pyliftover).")
-    lo = LiftOver(chain_file)
-    new_chr, new_pos, strand = [], [], []
-    for c, p in zip(df["chr"], df["pos"]):
-        hit = lo.convert_coordinate(f"chr{c}", int(p) - 1) if pd.notna(p) else None
-        if hit:
-            new_chr.append(hit[0][0].replace("chr", "").upper())
-            new_pos.append(hit[0][1] + 1)
-            strand.append(hit[0][2])
-        else:
-            new_chr.append(np.nan); new_pos.append(np.nan); strand.append("+")
-    df = df.copy()
-    df["chr"] = norm_chr(pd.Series(new_chr, index=df.index)).where(pd.notna(new_chr))
-    df["pos"] = new_pos
-    if "akey" in df:
-        minus = (np.array(strand) == "-") & df["akey"].notna().to_numpy()
-        if minus.any():
-            df.loc[minus, "akey"] = complement_key(df.loc[minus, "akey"]).tolist()
-    return df
+        sys.exit("ERROR: reading the PolyFun parquet files needs pyarrow (pip install pyarrow).")
+    pf = pq.ParquetFile(path)
+    names = pf.schema_arrow.names
+    colmap = {
+        "CHR": pick(names, "CHR", "CHROM"),
+        "BP": pick(names, "BP", "POS"),
+        "A1": pick(names, "A1"),
+        "A2": pick(names, "A2"),
+        "snpvar": pick(names, "snpvar_bin", "SNPVAR", "snpvar"),
+        "SNP": pick(names, "SNP", "rsid"),
+    }
+    missing = [k for k, v in colmap.items() if v is None and k != "SNP"]
+    if missing:
+        sys.exit(f"ERROR: {path} lacks columns {missing}. Columns present: {names}")
+    use = {k: v for k, v in colmap.items() if v is not None}
+    for batch in pf.iter_batches(batch_size=batch_size, columns=list(use.values())):
+        df = batch.to_pandas()
+        yield df.rename(columns={v: k for k, v in use.items()})
 
 
-# ---------------------------------------------------------------------------
-# Stream PolyFun, keeping only rows we can use
-# ---------------------------------------------------------------------------
-
-def load_polyfun(path: str, rsids=None, positions=None, chunksize=2_000_000) -> pd.DataFrame:
-    usecols = ["CHR", "BP", "SNP", "A1", "A2", "beta_prior_var"]
-    kept = []
-    n_read = 0
-    reader = pd.read_csv(path, sep=r"\s+", usecols=usecols, chunksize=chunksize,
-                         dtype={"CHR": str, "BP": np.int64, "SNP": str, "A1": str, "A2": str,
-                                "beta_prior_var": float})
-    for chunk in reader:
-        n_read += len(chunk)
-        mask = np.zeros(len(chunk), dtype=bool)
-        if rsids:
-            mask |= chunk["SNP"].isin(rsids).to_numpy()
-        if positions:
-            chunk_chr = norm_chr(chunk["CHR"])
-            key = chunk_chr + ":" + chunk["BP"].astype(str)
-            mask |= key.isin(positions).to_numpy()
-        if mask.any():
-            kept.append(chunk.loc[mask])
-        print(f"  ... scanned {n_read:,} PolyFun rows", file=sys.stderr, end="\r")
+def load_snpvar(files, how, keys, batch_reader=iter_parquet_batches):
+    """
+    Stream the PolyFun files, keep rows whose key is in `keys`, and track the
+    genome-wide maximum snpvar (needed for PolyFun's q floor).
+    """
+    kept, n_read, gmax = [], 0, 0.0
+    for f in files:
+        for b in batch_reader(f):
+            n_read += len(b)
+            gmax = max(gmax, float(np.nanmax(b["snpvar"].to_numpy(dtype=float))) if len(b) else 0.0)
+            if how == "rsid":
+                if "SNP" not in b:
+                    sys.exit("ERROR: --match-on rsid but the PolyFun files have no SNP column; "
+                             "use --match-on position.")
+                mask = b["SNP"].isin(keys)
+            else:
+                key = norm_chr(b["CHR"]) + ":" + b["BP"].astype(np.int64).astype(str)
+                mask = key.isin(keys)
+            if mask.any():
+                kept.append(b.loc[mask.to_numpy()])
+            print(f"  ... scanned {n_read:,} PolyFun rows", file=sys.stderr, end="\r")
     print("", file=sys.stderr)
-    pf = pd.concat(kept, ignore_index=True) if kept else pd.DataFrame(columns=usecols)
+    cols = ["CHR", "BP", "A1", "A2", "snpvar", "SNP"]
+    pf = pd.concat(kept, ignore_index=True) if kept else pd.DataFrame(columns=cols)
+    if "SNP" not in pf:
+        pf["SNP"] = pd.NA
     pf["chr"] = norm_chr(pf["CHR"])
     pf["pos"] = pf["BP"].astype(float)
-    pf["akey"] = allele_key(pf["A1"], pf["A2"])
-    pf["akey_comp"] = complement_key(pf["akey"]) if len(pf) else pf["akey"]
-    print(f"Kept {len(pf):,} of {n_read:,} PolyFun rows relevant to pending loci", file=sys.stderr)
-    return pf
+    pf["akey"] = allele_key(pf["A1"], pf["A2"]) if len(pf) else pd.Series(dtype=str)
+    pf["akey_comp"] = complement_key(pf["akey"]) if len(pf) else pd.Series(dtype=str)
+    print(f"Kept {len(pf):,} of {n_read:,} PolyFun rows relevant to pending loci "
+          f"(genome-wide max snpvar = {gmax:.4g})", file=sys.stderr)
+    return pf, gmax
 
 
 def match_locus(v: pd.DataFrame, pf: pd.DataFrame, how: str) -> pd.DataFrame:
-    """Return v with beta_prior_var / polyfun_snp / match_method columns."""
+    """Add snpvar / polyfun_snp / match_method to v (unordered alleles, strand flips allowed)."""
+    vv = v.reset_index()
     if how == "rsid":
-        m = v.reset_index().merge(pf, left_on="rsid", right_on="SNP", how="inner",
-                                  suffixes=("", "_pf"))
-        akey_v = "akey" if "akey" in v else None
+        m = vv.dropna(subset=["rsid"]).merge(pf, left_on="rsid", right_on="SNP", suffixes=("", "_pf"))
     else:
-        m = v.dropna(subset=["chr", "pos"]).reset_index().merge(
-            pf, on=["chr", "pos"], how="inner", suffixes=("", "_pf"))
-        akey_v = "akey" if "akey" in v else None
-
+        m = vv.dropna(subset=["chr", "pos"]).merge(pf, on=["chr", "pos"], suffixes=("", "_pf"))
     if len(m):
-        if akey_v is not None:
-            ok = (m[akey_v] == m["akey_pf"]) | (m[akey_v] == m["akey_comp"])
-            # rsID mode: variants with unknown alleles can still match on rsID
-            if how == "rsid":
-                ok |= m[akey_v].isna()
-            m = m[ok]
-        elif how == "position":
-            # No MVP alleles: only accept positions with a single PolyFun record
-            m = m[~m.duplicated(subset=["index"], keep=False)]
+        m = m[(m["akey"] == m["akey_pf"]) | (m["akey"] == m["akey_comp"])]
         m = m.drop_duplicates(subset=["index"], keep="first").set_index("index")
 
     out = v.copy()
-    out["beta_prior_var"] = np.nan
+    out["snpvar"] = np.nan
     out["polyfun_snp"] = pd.NA
     out["match_method"] = pd.NA
     if len(m):
-        out.loc[m.index, "beta_prior_var"] = m["beta_prior_var"].astype(float)
-        out.loc[m.index, "polyfun_snp"] = m["SNP"]
+        out.loc[m.index, "snpvar"] = m["snpvar"].astype(float)
+        snp_label = m["SNP"].where(m["SNP"].notna(),
+                                   m["chr"] + ":" + m["pos"].astype(np.int64).astype(str)
+                                   + ":" + m["A1"].astype(str) + ":" + m["A2"].astype(str))
+        out.loc[m.index, "polyfun_snp"] = snp_label
         out.loc[m.index, "match_method"] = how
     return out
 
 
-def to_prior_table(matched: pd.DataFrame) -> pd.DataFrame:
-    bpv = matched["beta_prior_var"].astype(float)
-    pos = bpv[bpv > 0]
-    if len(pos):
-        # Guard against zero/negative variances before scaling
-        bpv = bpv.where(bpv.isna() | (bpv > 0), pos.min())
-        weight = bpv / pos.median()
-    else:
-        weight = bpv * np.nan
+def to_prior_table(matched: pd.DataFrame, floor: float) -> pd.DataFrame:
+    snpvar = matched["snpvar"].astype(float)
+    if floor > 0:
+        snpvar = snpvar.where(snpvar.isna() | (snpvar >= floor), floor)
+    ok = snpvar[snpvar > 0]
+    weight = snpvar / ok.median() if len(ok) else snpvar * np.nan
     return pd.DataFrame({
         "SNP_ID": matched["SNP_ID"],
         "prior_weight": weight,
-        "beta_prior_var": matched["beta_prior_var"],
+        "snpvar": snpvar,
         "polyfun_snp": matched["polyfun_snp"],
         "match_method": matched["match_method"],
     })
@@ -286,19 +246,26 @@ def to_prior_table(matched: pd.DataFrame) -> pd.DataFrame:
 # Main
 # ---------------------------------------------------------------------------
 
-def main():
+def main(batch_reader=iter_parquet_batches):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--polyfun-file", default=DEFAULT_POLYFUN)
+    ap.add_argument("--snpvar-dir", default=DEFAULT_SNPVAR_DIR,
+                    help="Folder holding snpvar_meta.chr1_7.parquet and snpvar_meta.chr8_22.parquet")
     ap.add_argument("--loci-file", default=str(DEFAULT_LOCI_FILE))
     ap.add_argument("--sumstats-dir", default=str(DEFAULT_SUMSTATS_DIR))
     ap.add_argument("--out-dir", default=str(DEFAULT_OUT_DIR))
-    ap.add_argument("--match-on", choices=["auto", "rsid", "position"], default="auto")
-    ap.add_argument("--liftover-chain", default=None,
-                    help="Chain file from the MVP build to the PolyFun build (e.g. hg38ToHg19.over.chain.gz)")
+    ap.add_argument("--match-on", choices=["position", "rsid"], default="position")
+    ap.add_argument("--q", type=float, default=100,
+                    help="Cap on the largest:smallest snpvar ratio, as in PolyFun (0 = no cap)")
     ap.add_argument("--min-match-rate", type=float, default=0.5,
                     help="Abort without writing if the overall fraction of matched variants is below this")
     ap.add_argument("--force", action="store_true", help="Rebuild prior files that already exist")
     args = ap.parse_args()
+
+    files = [str(Path(args.snpvar_dir) / f) for f in SNPVAR_FILES]
+    missing = [f for f in files if not Path(f).exists()]
+    if missing:
+        sys.exit(f"ERROR: PolyFun snpvar files not found: {missing}. If they are tiny text files, "
+                 f"run `git lfs pull` in the repo.")
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -306,12 +273,10 @@ def main():
     loci = pd.read_csv(args.loci_file, sep="\t", dtype={"chr": str})
 
     # 1) Which loci still need a prior file?
-    pending = {}
-    n_done = n_missing = 0
+    pending, n_done, n_missing = {}, 0, 0
     for locus_id in loci["locus_id"]:
-        prior_out = out_dir / f"{locus_id}{PRIOR_SUFFIX}"
-        nomatch = out_dir / f"{locus_id}{NOMATCH_SUFFIX}"
-        if not args.force and (prior_out.exists() or nomatch.exists()):
+        if not args.force and ((out_dir / f"{locus_id}{PRIOR_SUFFIX}").exists()
+                               or (out_dir / f"{locus_id}{NOMATCH_SUFFIX}").exists()):
             n_done += 1
             continue
         vfile = sumstats_dir / f"{locus_id}.variants.tsv"
@@ -326,45 +291,27 @@ def main():
     if not pending:
         return
 
-    # 2) Decide matching strategy (same for all loci, so behaviour is uniform)
-    has_rsid = all("rsid" in v for v in pending.values())
-    has_pos = all({"chr", "pos"} <= set(v.columns) for v in pending.values())
-    how = args.match_on
-    if how == "auto":
-        how = "rsid" if has_rsid else ("position" if has_pos else None)
-    if how is None or (how == "rsid" and not has_rsid) or (how == "position" and not has_pos):
-        example = next(iter(pending.values()))
-        sys.exit("ERROR: could not find rsIDs or chr/pos in the variant files for "
-                 f"--match-on {args.match_on}. Columns found: {list(example.columns)}; "
-                 f"example SNP_IDs: {example['SNP_ID'].head(3).tolist()}")
-    if how == "position" and not args.liftover_chain:
-        print("WARNING: matching on position with no --liftover-chain. MVP is GRCh38 and the "
-              "UKB PolyFun file is hg19, so expect very few matches unless your variant "
-              "positions are already hg19.", file=sys.stderr)
-    print(f"Matching on: {how}", file=sys.stderr)
-
-    if how == "position" and args.liftover_chain:
-        pending = {k: liftover_positions(v, args.liftover_chain) for k, v in pending.items()}
-
-    # 3) Stream PolyFun once, filtered to needed keys
-    if how == "rsid":
-        rsids = set().union(*(set(v["rsid"].dropna()) for v in pending.values()))
-        pf = load_polyfun(args.polyfun_file, rsids=rsids)
+    # 2) Stream PolyFun once, filtered to the keys we need
+    if args.match_on == "rsid":
+        keys = set().union(*(set(v["rsid"].dropna()) for v in pending.values()))
     else:
-        positions = set()
+        keys = set()
         for v in pending.values():
             ok = v.dropna(subset=["chr", "pos"])
-            positions |= set(ok["chr"] + ":" + ok["pos"].astype(np.int64).astype(str))
-        pf = load_polyfun(args.polyfun_file, positions=positions)
+            keys |= set(ok["chr"] + ":" + ok["pos"].astype(np.int64).astype(str))
+    print(f"Matching on: {args.match_on}", file=sys.stderr)
+    pf, gmax = load_snpvar(files, args.match_on, keys, batch_reader)
+    floor = gmax / args.q if args.q and args.q > 0 else 0.0
 
-    # 4) Match every pending locus, then sanity-check before writing anything
+    # 3) Match every pending locus, then sanity-check before writing anything
     results, summary = {}, []
     for locus_id, v in pending.items():
-        m = match_locus(v, pf, how)
-        n, k = len(m), int(m["beta_prior_var"].notna().sum())
+        m = match_locus(v, pf, args.match_on)
+        n, k = len(m), int(m["snpvar"].notna().sum())
         results[locus_id] = m
         summary.append({"locus_id": locus_id, "n_variants": n, "n_matched": k,
-                        "match_rate": k / n if n else 0.0, "match_method": how})
+                        "match_rate": k / n if n else 0.0, "match_method": args.match_on,
+                        "source": "snpvar_meta", "q": args.q})
         if n and k / n < 0.5:
             print(f"NOTE: low PolyFun match rate for {locus_id}: {k}/{n}", file=sys.stderr)
 
@@ -373,19 +320,22 @@ def main():
     print(f"Overall PolyFun match rate: {summ['n_matched'].sum():,}/{summ['n_variants'].sum():,} "
           f"({overall:.1%})", file=sys.stderr)
     if overall < args.min_match_rate:
+        diag = out_dir / "polyfun_match_summary.ABORTED.tsv"
+        summ.to_csv(diag, sep="\t", index=False)
         sys.exit(f"ERROR: overall match rate {overall:.1%} is below --min-match-rate "
-                 f"{args.min_match_rate:.0%}. Nothing written. Check the variant ID scheme / genome "
-                 f"build (try --match-on position --liftover-chain hg38ToHg19.over.chain.gz).")
+                 f"{args.min_match_rate:.0%}. Nothing written. Per-locus rates: {diag}")
 
-    # 5) Write
+    # 4) Write
     n_written = n_nomatch = 0
     for locus_id, m in results.items():
-        if m["beta_prior_var"].notna().sum() == 0:
-            touch_atomic(out_dir / f"{locus_id}{NOMATCH_SUFFIX}",
-                         "No variants in this locus matched the PolyFun file.\n")
+        if m["snpvar"].notna().sum() == 0:
+            atomic_write_text(out_dir / f"{locus_id}{NOMATCH_SUFFIX}",
+                              lambda p: Path(p).write_text("No variants matched the PolyFun snpvar files.\n"))
             n_nomatch += 1
             continue
-        atomic_write_tsv(to_prior_table(m), out_dir / f"{locus_id}{PRIOR_SUFFIX}")
+        table = to_prior_table(m, floor)
+        atomic_write_text(out_dir / f"{locus_id}{PRIOR_SUFFIX}",
+                          lambda p, t=table: t.to_csv(p, sep="\t", index=False, na_rep="NA"))
         n_written += 1
 
     summ_file = out_dir / "polyfun_match_summary.tsv"
