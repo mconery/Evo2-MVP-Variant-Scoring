@@ -1030,6 +1030,13 @@ if ("polyfun" %in% names(res)) {
               APPROACHES$colour[APPROACHES$id == "polyfun"]),
             paste0(OUT_DIR, "/plots/venn_overlap_evo2_polyfun.pdf"))
 }
+if ("permuted" %in% names(res) & "polyfun" %in% names(res)) {
+  make_venn(orig_all_variants, cs_pos_ids("permuted"), cs_pos_ids("polyfun"),
+            c("Original (S11)", "Permuted Evo2 Prior", "PolyFun Prior"),
+            c("#66C2A5", APPROACHES$colour[APPROACHES$id == "evo2_prior"],
+              APPROACHES$colour[APPROACHES$id == "polyfun"]),
+            paste0(OUT_DIR, "/plots/venn_overlap_permuted_polyfun.pdf"))
+}
 
 # PolyFun coverage: % of each setting's CS variants without a PolyFun prior,
 # against the background % among all analysed variants (dashed line)
