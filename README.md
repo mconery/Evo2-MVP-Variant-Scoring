@@ -13,6 +13,7 @@ Evo2-MVP-Variant-Scoring/
 │   ├── ld_matrices                  # Code for generating out-of-sample LD matrices from 1000G reference
 │   ├── loci_definition              # Scripts for defining loci from previous Verma et al. (2024) GWAS
 |   ├── priors                       # Scripts for converting Evo 2 scores into priors
+|   ├── s-ldsc                       # Scripts for calculating heritability enrichment of fine-mapped credible sets
 |   └── setup                        # Launcher scripts for configuring analysis output folders
 |
 ├── MVP_Low-High_Variant_Test/       # Discriminative performance experiment
@@ -34,6 +35,9 @@ Evo2-MVP-Variant-Scoring/
 ```
 
 ## Experimental Tracks
+
+### Evo2-MVP-Variant-Scoring
+Evaluates whether Evo2 delta scores can provide robust fine-mapping priors that can be used to improve accuracy and resolution of fine-mapping results relative to uninformative priors and Polyfun. Results are checked for heritability enrichment with S-LDSC. 
 
 ### MVP Low-High Variant Test
 Evaluates whether Evo2 delta scores can differentiate high-confidence causal variants (PIP ≥ 0.95) from low-confidence variants (PIP < 0.05). Variants are matched on minor allele frequency (MAF), p-value, and VEP annotation using k-nearest neighbors to control for confounders. Results are compared against conservation scores from phastCons, phyloP, and GERP.
@@ -172,6 +176,9 @@ Maps the loci using 1000 Genomes LD matrices and CARMA both with and without pri
 
 ### Step 6 - Collation and Synthesis
 Collates the results and generates output figure.
+
+### Step 7 - S-LDSC Heritability Enrichment testing.
+Checks for heritability enrichment of credible sets generated with each of four prior types.
 Rscript timing_plot_script.R
 ```
 Produces three plots: parallelism strategy comparison, run time vs. context length, and chunk size vs. run time.
